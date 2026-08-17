@@ -1,0 +1,147 @@
+# PyStand bootstrap for MoTranslate Next.
+#
+# PyStand runs this file with the embedded Python next to the exe. The same
+# script serves two exes that share one runtime/site-packages folder:
+#
+#   * MoTranslate.exe  (PyStand-x64-GUI)  -> desktop mode:
+#       Gradio UI hosted inside a native PyWebView (WebView2) window.
+#   * pdf2zh.exe            (PyStand-x64-CLI)  -> legacy mode:
+#       console CLI, or Gradio UI opened in the system browser (--gui).
+#
+# Common to both modes:
+#   * translation runs in a multiprocessing child -> it must reuse the
+#     embedded pythonw.exe instead of re-launching PyStand.exe.
+#   * offline babeldoc assets (offline_assets_*.zip) are restored on startup.
+#   * logs go to %LOCALAPPDATA%/MoTranslate-next/desktop.log because the
+#     GUI subsystem exe has no console.
+
+import asyncio
+import logging
+import multiprocessing
+import os
+import pathlib
+import sys
+import traceback
+
+EXE_DIR = os.path.dirname(os.path.abspath(__file__))
+EXE_NAME = os.path.basename(sys.argv[0] or "").lower()
+DESKTOP_MODE = EXE_NAME.startswith("motranslate")
+
+LOG_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA", EXE_DIR), "MoTranslate-next"
+)
+try:
+    os.makedirs(LOG_DIR, exist_ok=True)
+except OSError:
+    LOG_DIR = EXE_DIR
+LOG_FILE = os.path.join(LOG_DIR, "desktop.log")
+
+logging.basicConfig(
+    filename=LOG_FILE,
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logging.getLogger("pystand").info(
+    "bootstrap mode=%s exe=%s int_dir=%s",
+    "desktop" if DESKTOP_MODE else "legacy",
+    sys.argv[0],
+    EXE_DIR,
+)
+
+# Critical: the translation subprocess must be spawned with the embedded
+# pythonw.exe; otherwise multiprocessing would relaunch PyStand.exe and run
+# this bootstrap script again (infinite recursion / extra windows).
+multiprocessing.set_executable(os.path.join(EXE_DIR, "runtime", "pythonw.exe"))
+
+
+def _restore_offline_assets() -> None:
+    """Restore offline babeldoc asset packages shipped next to the exe.
+
+    Only the package whose tag matches the *current* babeldoc metadata is
+    restored (``restore_offline_assets_package`` exits the process on a tag
+    mismatch, so mismatched/outdated zips are ignored instead).
+    """
+    try:
+        import babeldoc.assets.assets
+
+        expected_tag = babeldoc.assets.assets.get_offline_assets_tag()
+        expected_zip = os.path.join(EXE_DIR, f"offline_assets_{expected_tag}.zip")
+        if os.path.exists(expected_zip):
+            print("restore offline assets:", expected_zip)
+            babeldoc.assets.assets.restore_offline_assets_package(
+                pathlib.Path(EXE_DIR)
+            )
+        else:
+            for f in os.listdir(EXE_DIR):
+                if f.endswith(".zip") and f.startswith("offline_assets_"):
+                    logging.getLogger("pystand").warning(
+                        "ignoring offline assets zip %r (tag does not match "
+                        "current babeldoc metadata; expected tag %s...)",
+                        f,
+                        expected_tag[:12],
+                    )
+    except BaseException:
+        traceback.print_exc()
+        logging.getLogger("pystand").warning(
+            "offline asset restore failed; continuing with online downloads",
+            exc_info=True,
+        )
+
+
+def _fatal(exc: BaseException) -> None:
+    """Log the fatal error; in desktop mode also pop a message box."""
+    with open(LOG_FILE, "a", encoding="utf-8") as fh:
+        fh.write(f"\nFATAL: {exc!r}\n{traceback.format_exc()}\n")
+    if DESKTOP_MODE:
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(
+                0,
+                f"MoTranslate Next failed to start.\n\n{exc!r}\n\n"
+                f"Details: {LOG_FILE}",
+                "MoTranslate Next - Startup Error",
+                0x10,
+            )
+        except Exception:
+            pass
+
+
+def _run_desktop() -> int:
+    # Clean argv so gui.py's ConfigManager (argparse) sees a known flag set.
+    sys.argv = [sys.argv[0], "--gui"]
+    from pdf2zh_next.desktop import main
+
+    return main()
+
+
+def _run_legacy() -> int:
+    wait_for_input = False
+    if len(sys.argv) == 1:
+        sys.argv.append("--gui")
+        wait_for_input = True
+
+    import pdf2zh_next.main
+
+    code = asyncio.run(pdf2zh_next.main.main())
+    print(f"pdf2zh_next.main.main() return code: {code}")
+    if wait_for_input:
+        input("Press Enter to continue...")
+    return code
+
+
+def main() -> int:
+    _restore_offline_assets()
+    if DESKTOP_MODE:
+        return _run_desktop()
+    return _run_legacy()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        _fatal(exc)
+        sys.exit(1)
